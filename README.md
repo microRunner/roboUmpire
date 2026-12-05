@@ -11,6 +11,38 @@
 
 ---
 
+## Demo & Sample Outputs
+
+### Slow-Motion Hawk-Eye & DRS Replays (0.25×)
+
+<table>
+  <tr>
+    <td align="center">
+      <strong>LBW: OUT (Three Reds)</strong><br/>
+      <img src="assets/demo_lbw_out.gif" alt="LBW OUT slow-motion DRS replay" width="320" /><br/>
+      <sub>No Bat (Pad) · Pitching In Line · Impact In Line · Wickets Hitting (<a href="assets/demo_lbw_out.mp4">full MP4</a>)</sub>
+    </td>
+    <td align="center">
+      <strong>Close Call — NOT OUT (Umpire's Call)</strong><br/>
+      <img src="assets/demo_close_not_out.gif" alt="Close call NOT OUT slow-motion DRS replay" width="320" /><br/>
+      <sub>Missed bat, hit pad · Clipping leg stump (Umpire's Call), saved by pitching outside leg</sub>
+    </td>
+  </tr>
+</table>
+
+### Diagnostic Summaries (Camera View + Side View + Top-Down Pitch Map)
+
+#### 1. LBW: OUT — Three Reds (`28.7 km/h`, `4.3 px` fit error)
+![LBW OUT summary](assets/demo_lbw_out.png)
+
+#### 2. Close Call — Missed Bat, Hit Pad, NOT OUT (`29.3 km/h`, Umpire's Call clipping by 2.8 cm)
+![Close call NOT OUT summary](assets/demo_close_not_out.png)
+
+#### 3. Saved by UltraEdge — Bat Hit Overrides Three Reds (`27.1 km/h`, `4.2 px` fit error)
+![Bat hit saved by UltraEdge summary](assets/demo_bat_saved.png)
+
+---
+
 ## Features
 - **Single-Camera 3D Ball Tracking**: Place one smartphone on the floor beside the bowler (60 fps portrait). Uses gravity ($g = 9.81\text{ m/s}^2$), apparent ball diameter, and automatic stump calibration to reconstruct the full 3D trajectory.
 - **Automatic Delivery Detection**: Scans an entire session video and isolates every bowled delivery (filtering out walking, throw-backs, and phone pickup).
