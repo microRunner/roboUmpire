@@ -1,0 +1,15 @@
+# Python virtual environment & caches
+.venv/
+__pycache__/
+*.py[cod]
+
+# Local video recordings & rendered outputs (large binary media)
+samples/
+output/
+output_*/
+*.mp4
+*.mov
+
+# OS / editor clutter
+.DS_Store
+*.swp
