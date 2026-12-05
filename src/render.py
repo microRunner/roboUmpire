@@ -382,76 +382,68 @@ def render_delivery_replay(
     end_f = delivery.end_frame + 12
     n_frames = end_f - start_f + 1
 
-    # Fast exact-frame extraction via ffmpeg at 1080x1920 portrait
-    start_s = max(0.0, (start_f - 2) / cal.fps)
-    dur_s = (n_frames + 6) / cal.fps
     w_full, h_full = cal.width, cal.height
-
-    # Use OpenCV only on a tiny fast H.264 clip cut by ffmpeg (guarantees frame-accurate sync!)
-    clip_tmp = out_mp4 + ".clip.mp4"
-    subprocess.run(
-        [
-            "ffmpeg", "-y", "-v", "error",
-            "-ss", f"{start_f / cal.fps:.4f}",
-            "-i", video_path,
-            "-frames:v", str(n_frames),
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p",
-            clip_tmp,
-        ],
-        check=True,
-    )
-
-    cap = cv2.VideoCapture(clip_tmp)
     out_w, out_h = 540, 960
-    tmp_mp4 = out_mp4 + ".raw.mp4"
-    writer = cv2.VideoWriter(tmp_mp4, cv2.VideoWriter_fourcc(*"mp4v"), 15.0, (out_w, out_h))
+    frame_bytes = w_full * h_full * 3
+
+    # Pipe raw frames directly from ffmpeg decode -> overlay -> ffmpeg H.264 encode (zero temp files, 1 decode + 1 encode)
+    dec_cmd = [
+        "ffmpeg", "-v", "error",
+        "-ss", f"{start_f / cal.fps:.4f}",
+        "-i", video_path,
+        "-frames:v", str(n_frames),
+        "-f", "rawvideo", "-pix_fmt", "bgr24",
+        "-",
+    ]
+    enc_cmd = [
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "rawvideo", "-pix_fmt", "bgr24",
+        "-s", f"{out_w}x{out_h}", "-r", "15",
+        "-i", "-",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "22", "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        out_mp4,
+    ]
+    dec_proc = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, bufsize=frame_bytes * 2)
+    enc_proc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, bufsize=out_w * out_h * 3 * 4)
 
     impact_frame_img = None
     imp_idx = delivery.impact_idx if delivery.impact_idx is not None else len(delivery.detections) - 1
     imp_frame_num = delivery.detections[imp_idx].frame_idx
     last_vis = None
 
-    for offset in range(n_frames):
-        ok, frame = cap.read()
-        if not ok:
-            break
-        frame = ensure_portrait(frame)
-        f_idx = start_f + offset
-        if f_idx == imp_frame_num:
-            impact_frame_img = frame.copy()
+    try:
+        for offset in range(n_frames):
+            raw = dec_proc.stdout.read(frame_bytes)
+            if len(raw) < frame_bytes:
+                break
+            frame = ensure_portrait(np.frombuffer(raw, dtype=np.uint8).reshape((h_full, w_full, 3)).copy())
+            f_idx = start_f + offset
+            if f_idx == imp_frame_num:
+                impact_frame_img = frame.copy()
 
-        t_s = f_idx / cal.fps
-        vis = draw_hawkeye_overlay(frame, cal, delivery, traj, up_to_time=t_s, show_prediction=True)
-        last_vis = vis
-        writer.write(cv2.resize(vis, (out_w, out_h), interpolation=cv2.INTER_AREA))
+            t_s = f_idx / cal.fps
+            vis = draw_hawkeye_overlay(frame, cal, delivery, traj, up_to_time=t_s, show_prediction=True)
+            last_vis = vis
+            enc_proc.stdin.write(cv2.resize(vis, (out_w, out_h), interpolation=cv2.INTER_AREA).tobytes())
 
-    cap.release()
-    Path(clip_tmp).unlink(missing_ok=True)
+        # Animated TV DRS reveal on freeze frame (3.5 seconds @ 15fps):
+        # Stage 1 (ULTRAEDGE) -> Stage 2 (PITCHING) -> Stage 3 (IMPACT) -> Stage 4 (WICKETS + STUMP VIEW)
+        if last_vis is not None:
+            base_freeze = impact_frame_img if impact_frame_img is not None else last_vis
+            for stage, n_rep in [(1, 10), (2, 8), (3, 8), (4, 26)]:
+                freeze = draw_hawkeye_overlay(
+                    base_freeze, cal, delivery, traj, up_to_time=1e9, show_prediction=True, drs_stage=stage
+                )
+                freeze_bytes = cv2.resize(freeze, (out_w, out_h), interpolation=cv2.INTER_AREA).tobytes()
+                for _ in range(n_rep):
+                    enc_proc.stdin.write(freeze_bytes)
 
-    # Animated TV DRS reveal on freeze frame (3.5 seconds @ 15fps):
-    # Stage 1 (ULTRAEDGE) -> Stage 2 (PITCHING) -> Stage 3 (IMPACT) -> Stage 4 (WICKETS + STUMP VIEW)
-    if last_vis is not None:
-        base_freeze = impact_frame_img if impact_frame_img is not None else last_vis
-        for stage, n_rep in [(1, 10), (2, 8), (3, 8), (4, 26)]:
-            freeze = draw_hawkeye_overlay(
-                base_freeze, cal, delivery, traj, up_to_time=1e9, show_prediction=True, drs_stage=stage
-            )
-            freeze_small = cv2.resize(freeze, (out_w, out_h), interpolation=cv2.INTER_AREA)
-            for _ in range(n_rep):
-                writer.write(freeze_small)
-
-        render_summary_image(base_freeze, cal, delivery, traj, out_summary_png)
-
-    writer.release()
-
-    # Re-encode to H.264 for universal playback (Chrome / Android / Chromebook)
-    subprocess.run(
-        [
-            "ffmpeg", "-y", "-v", "error",
-            "-i", tmp_mp4,
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "22",
-            out_mp4,
-        ],
-        check=False,
-    )
-    Path(tmp_mp4).unlink(missing_ok=True)
+            render_summary_image(base_freeze, cal, delivery, traj, out_summary_png)
+    finally:
+        if dec_proc.stdout:
+            dec_proc.stdout.close()
+        dec_proc.wait()
+        if enc_proc.stdin:
+            enc_proc.stdin.close()
+        enc_proc.wait()

@@ -1,14 +1,16 @@
 """End-to-end LBW ball-tracking & Hawk-Eye trajectory projection pipeline."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 from dataclasses import asdict
 from pathlib import Path
 
 import cv2
 
 from audio_edge import load_mono_audio
-from calibrate import CalibrationResult, calibrate_video
+from calibrate import CalibrationResult, calibrate_video, refine_yaw_from_calibration_balls
 from config import DEFAULT_CONFIG, SetupConfig
 from make_viewer import build_viewer
 from physics import fit_3d_trajectory
@@ -35,6 +37,7 @@ def main() -> None:
 
     if args.skip_scan and (out_dir / "calibration.json").exists() and (out_dir / "tracks.json").exists():
         cal = CalibrationResult(**json.loads((out_dir / "calibration.json").read_text()))
+        bg = cv2.imread(str(out_dir / "background.jpg")) if (out_dir / "background.jpg").exists() else None
         raw_tracks = json.loads((out_dir / "tracks.json").read_text())
         deliveries = [
             DeliveryTrack(
@@ -51,16 +54,32 @@ def main() -> None:
     else:
         print("[1/3] Calibrating scene and detecting stumps...")
         cal, bg = calibrate_video(args.video, str(out_dir), cfg)
-        print(f"      Stumps detected: h={cal.stump_y_bottom - cal.stump_y_top:.1f}px, f={cal.focal_px:.1f}px")
+        print(
+            f"      Stumps detected: h={cal.stump_y_bottom - cal.stump_y_top:.1f}px, "
+            f"f={cal.focal_px:.1f}px, yaw={math.degrees(cal.yaw_rad):+.2f}deg"
+        )
 
         print("[2/3] Scanning video and tracking deliveries...")
         deliveries = scan_and_track_deliveries(args.video, bg, cal)
         save_tracks(deliveries, str(out_dir / "tracks.json"))
         print(f"      Found {len(deliveries)} deliveries.")
 
+    # Optional auto-calibration from 1-2 leading straight, no-batsman deliveries
+    if bg is not None and deliveries:
+        old_yaw = cal.yaw_rad
+        cal, n_cal = refine_yaw_from_calibration_balls(args.video, bg, cal, deliveries, cfg, str(out_dir))
+        if n_cal > 0:
+            print(
+                f"      Auto-calibrated from {n_cal} straight no-batsman delivery(ies): "
+                f"yaw {math.degrees(old_yaw):+.2f}deg -> {math.degrees(cal.yaw_rad):+.2f}deg "
+                f"(stump_x={cal.stump_center_x_m*100:+.1f}cm)"
+            )
+            deliveries = deliveries[n_cal:]
+
     print("[3/3] Extracting UltraEdge audio, fitting 3D trajectories, and rendering DRS replays...")
     audio = load_mono_audio(args.video, sr=48000)
     trajectories = []
+    render_jobs = []
     valid_id = 0
     for d in deliveries:
         traj = fit_3d_trajectory(d, cal, cfg, batter_hand=args.batter.upper(), audio=audio, audio_sr=48000)
@@ -72,7 +91,19 @@ def main() -> None:
         trajectories.append(traj)
         mp4_path = str(out_dir / f"delivery_{d.delivery_id:02d}_hawkeye.mp4")
         png_path = str(out_dir / f"delivery_{d.delivery_id:02d}_summary.png")
-        render_delivery_replay(args.video, cal, d, traj, mp4_path, png_path)
+        render_jobs.append((d, traj, mp4_path, png_path))
+
+    if render_jobs:
+        max_workers = min(4, len(render_jobs))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = [
+                pool.submit(render_delivery_replay, args.video, cal, d, traj, mp4_p, png_p)
+                for (d, traj, mp4_p, png_p) in render_jobs
+            ]
+            for fut in futs:
+                fut.result()
+
+    for d, traj, _, _ in render_jobs:
         lbw_str = (
             f"LBW: {traj.lbw.decision:13s} "
             f"[Edge:{traj.lbw.ultraedge} | Pitch:{traj.lbw.pitching} | Imp:{traj.lbw.impact} | Wkts:{traj.lbw.wickets}]"

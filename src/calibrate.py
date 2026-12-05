@@ -2,6 +2,7 @@
 
 import json
 import math
+import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Tuple
@@ -33,17 +34,22 @@ class CalibrationResult:
     stump_width_m: float
     stump_center_x_m: float
     horizon_y_px: float
+    yaw_rad: float = 0.0
 
     def project_3d_to_2d(self, x: float, y: float, z: float) -> Tuple[float, float, float]:
-        """Project world (X right, Y up from floor, Z forward) to (u, v, z_cam)."""
+        """Project world (X right, Y up from floor, Z forward along pitch) to (u, v, z_cam)."""
         dx = x
         dy = y - self.camera_height_m
         dz = z
+        cyw = math.cos(self.yaw_rad)
+        syw = math.sin(self.yaw_rad)
+        x1 = dx * cyw - dz * syw
+        z1 = dx * syw + dz * cyw
         ct = math.cos(self.pitch_rad)
         st = math.sin(self.pitch_rad)
-        xc = dx
-        zc = dz * ct + dy * st
-        yc = -dy * ct + dz * st
+        xc = x1
+        zc = z1 * ct + dy * st
+        yc = -dy * ct + z1 * st
         if zc <= 1e-4:
             return (float("nan"), float("nan"), zc)
         u = self.cx + self.focal_px * (xc / zc)
@@ -52,30 +58,64 @@ class CalibrationResult:
 
     def floor_point_from_pixel(self, u: float, v: float, y_world: float = 0.0) -> Tuple[float, float, float]:
         """Intersect camera ray through (u, v) with horizontal plane Y = y_world."""
-        # Ray in camera coords: (xc, yc, zc) = ((u-cx)/f, (v-cy)/f, 1)
         rx = (u - self.cx) / self.focal_px
         ry = (v - self.cy) / self.focal_px
         rz = 1.0
-        # Rotate camera -> world:
-        # dy = -yc*ct + zc*st
-        # dz =  yc*st + zc*ct
         ct = math.cos(self.pitch_rad)
         st = math.sin(self.pitch_rad)
+        x1_dir = rx
         dy_dir = -ry * ct + rz * st
-        dz_dir = ry * st + rz * ct
-        dx_dir = rx
+        z1_dir = ry * st + rz * ct
+        cyw = math.cos(self.yaw_rad)
+        syw = math.sin(self.yaw_rad)
+        dx_dir = x1_dir * cyw + z1_dir * syw
+        dz_dir = -x1_dir * syw + z1_dir * cyw
         if abs(dy_dir) < 1e-6:
             return (float("nan"), y_world, float("nan"))
         t = (y_world - self.camera_height_m) / dy_dir
         return (t * dx_dir, y_world, t * dz_dir)
 
     def apparent_radius_px(self, z: float, radius_m: float, y: float = 0.0) -> float:
-        """Expected apparent pixel radius of a sphere of radius_m at (0, y, z)."""
+        """Expected apparent pixel radius of a sphere of radius_m at (stump_center_x, y, z)."""
         dy = y - self.camera_height_m
-        zc = z * math.cos(self.pitch_rad) + dy * math.sin(self.pitch_rad)
+        z1 = self.stump_center_x_m * math.sin(self.yaw_rad) + z * math.cos(self.yaw_rad)
+        zc = z1 * math.cos(self.pitch_rad) + dy * math.sin(self.pitch_rad)
         if zc <= 1e-4:
             return float("nan")
         return self.focal_px * radius_m / zc
+
+    def with_yaw(self, yaw_rad: float) -> "CalibrationResult":
+        """Return a copy of this calibration updated with a new yaw_rad and consistent stump X/width."""
+        stump_cx_px = 0.5 * (self.stump_x_left + self.stump_x_right)
+        rx = (stump_cx_px - self.cx) / self.focal_px
+        dy_s = 0.5 * self.stump_height_m - self.camera_height_m
+        cp, sp = math.cos(self.pitch_rad), math.sin(self.pitch_rad)
+        cyw, syw = math.cos(yaw_rad), math.sin(yaw_rad)
+        z_s = self.camera_to_stumps_m
+        stump_center_x_m = (z_s * (syw + rx * cyw * cp) + rx * dy_s * sp) / (cyw - rx * syw * cp)
+        z1_stump = stump_center_x_m * syw + z_s * cyw
+        z_cam_stump = z1_stump * cp + dy_s * sp
+        stump_width_m = (self.stump_x_right - self.stump_x_left) * z_cam_stump / (self.focal_px * max(0.5, cyw))
+        return CalibrationResult(
+            width=self.width,
+            height=self.height,
+            fps=self.fps,
+            stump_x_left=self.stump_x_left,
+            stump_x_right=self.stump_x_right,
+            stump_y_top=self.stump_y_top,
+            stump_y_bottom=self.stump_y_bottom,
+            focal_px=self.focal_px,
+            cx=self.cx,
+            cy=self.cy,
+            pitch_rad=self.pitch_rad,
+            camera_height_m=self.camera_height_m,
+            camera_to_stumps_m=self.camera_to_stumps_m,
+            stump_height_m=self.stump_height_m,
+            stump_width_m=stump_width_m,
+            stump_center_x_m=stump_center_x_m,
+            horizon_y_px=self.horizon_y_px,
+            yaw_rad=yaw_rad,
+        )
 
 
 def ensure_portrait(frame: np.ndarray) -> np.ndarray:
@@ -86,31 +126,93 @@ def ensure_portrait(frame: np.ndarray) -> np.ndarray:
     return frame
 
 
-def extract_clean_background(video_path: str, sample_count: int = 25) -> Tuple[np.ndarray, float]:
-    """Compute a clean static background frame (picking unobstructed early frames + median)."""
-    cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        raise RuntimeError(f"Could not open video: {video_path}")
-    fps = cap.get(cv2.CAP_PROP_FPS) or 60.0
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+def _probe_video_meta(video_path: str) -> Tuple[int, int, float, float]:
+    """Fast ffprobe for (width, height, fps, duration_s) in portrait-aware display dimensions."""
+    cmd = [
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height,r_frame_rate,duration:stream_side_data=rotation:format=duration",
+        "-of", "json", video_path,
+    ]
+    out = subprocess.check_output(cmd, text=True)
+    info = json.loads(out)
+    st = info["streams"][0]
+    w, h = int(st["width"]), int(st["height"])
+    rot = 0
+    for sd in st.get("side_data_list", []):
+        if "rotation" in sd:
+            rot = abs(int(sd["rotation"]))
+    if rot in (90, 270):
+        w, h = h, w
+    num, den = st.get("r_frame_rate", "60/1").split("/")
+    fps = float(num) / max(1.0, float(den))
+    dur = float(st.get("duration") or info.get("format", {}).get("duration") or 0.0)
+    return w, h, fps, dur
 
-    # Sample frames across the entire video to find moments when stumps are unobstructed
-    candidate_indices = np.linspace(0, max(0, total_frames - 1), max(sample_count, 35), dtype=int)
+
+def extract_clean_background(video_path: str, sample_count: int = 25) -> Tuple[np.ndarray, float]:
+    """Compute a clean static background frame quickly via keyframe-only ffmpeg decode."""
+    w, h, fps, dur = _probe_video_meta(video_path)
+    # Fast path: decode ONLY keyframes (I-frames), auto-rotated by ffmpeg, subsample to ~35 frames
     frames = []
     green_scores = []
-    for idx in candidate_indices:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
-        ok, frame = cap.read()
-        if not ok:
-            continue
-        frame = ensure_portrait(frame)
-        h, w = frame.shape[:2]
-        roi = frame[int(h * 0.65):int(h * 0.88), int(w * 0.35):int(w * 0.65)]
-        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        mask = cv2.inRange(hsv, np.array([35, 90, 70]), np.array([85, 255, 255]))
-        green_scores.append(int(np.count_nonzero(mask)))
-        frames.append(frame)
-    cap.release()
+
+    cmd = [
+        "ffmpeg", "-v", "error",
+        "-skip_frame", "nokey",
+        "-i", video_path,
+        "-vsync", "0",
+        "-f", "rawvideo", "-pix_fmt", "bgr24",
+        "-",
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=w * h * 3 * 2)
+    frame_bytes = w * h * 3
+    all_keyframes = []
+    try:
+        while True:
+            raw = proc.stdout.read(frame_bytes)
+            if len(raw) < frame_bytes:
+                break
+            all_keyframes.append(np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3)).copy())
+    finally:
+        proc.stdout.close()
+        proc.wait()
+
+    # Subsample evenly to at most max(sample_count, 35) frames
+    max_samples = max(sample_count, 35)
+    if len(all_keyframes) > max_samples:
+        idxs = np.linspace(0, len(all_keyframes) - 1, max_samples, dtype=int)
+        all_keyframes = [all_keyframes[i] for i in idxs]
+
+    if len(all_keyframes) >= 5:
+        for frame in all_keyframes:
+            frame = ensure_portrait(frame)
+            fh, fw = frame.shape[:2]
+            roi = frame[int(fh * 0.65):int(fh * 0.88), int(fw * 0.35):int(fw * 0.65)]
+            hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+            mask = cv2.inRange(hsv, np.array([35, 90, 70]), np.array([85, 255, 255]))
+            green_scores.append(int(np.count_nonzero(mask)))
+            frames.append(frame)
+    else:
+        # Fallback for short clips with few keyframes
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            raise RuntimeError(f"Could not open video: {video_path}")
+        fps = cap.get(cv2.CAP_PROP_FPS) or fps or 60.0
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        candidate_indices = np.linspace(0, max(0, total_frames - 1), max_samples, dtype=int)
+        for idx in candidate_indices:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
+            ok, frame = cap.read()
+            if not ok:
+                continue
+            frame = ensure_portrait(frame)
+            fh, fw = frame.shape[:2]
+            roi = frame[int(fh * 0.65):int(fh * 0.88), int(fw * 0.35):int(fw * 0.65)]
+            hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+            mask = cv2.inRange(hsv, np.array([35, 90, 70]), np.array([85, 255, 255]))
+            green_scores.append(int(np.count_nonzero(mask)))
+            frames.append(frame)
+        cap.release()
 
     if not frames:
         raise RuntimeError("No frames could be read from video.")
@@ -224,6 +326,44 @@ def solve_camera_geometry(
     return focal_px, pitch_rad, stump_width_m, stump_center_x_m
 
 
+def estimate_hallway_yaw(
+    bg: np.ndarray,
+    horizon_y_px: float,
+    focal_px: float,
+    pitch_rad: float,
+) -> float:
+    """Estimate camera yaw (radians, positive = turned right) from hallway perspective vanishing point."""
+    h, w = bg.shape[:2]
+    cx = w / 2.0
+    gray = cv2.cvtColor(bg, cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(gray, 35, 110)
+    lines = cv2.HoughLinesP(edges, 1, np.pi / 180.0, 50, minLineLength=80, maxLineGap=15)
+    vp_xs = []
+    if lines is not None:
+        for x1, y1, x2, y2 in lines.reshape(-1, 4):
+            dx, dy = x2 - x1, y2 - y1
+            if abs(dy) < 10:
+                continue
+            ang = abs(math.degrees(math.atan2(dy, dx)))
+            if not (12.0 <= ang <= 78.0):
+                continue
+            t = (horizon_y_px - y1) / dy
+            vx = x1 + t * dx
+            if w * 0.20 < vx < w * 0.80:
+                vp_xs.append(vx)
+    if len(vp_xs) < 6:
+        return 0.0
+    arr = np.array(vp_xs, dtype=np.float64)
+    med = float(np.median(arr))
+    inliers = arr[np.abs(arr - med) < 60.0]
+    if len(inliers) < 5:
+        return 0.0
+    vp_x = float(np.median(inliers))
+    yaw_rad = math.atan2((cx - vp_x) * math.cos(pitch_rad), focal_px)
+    # Clamp to physically reasonable setup yaw (+/- 12 deg)
+    return float(max(-0.21, min(0.21, yaw_rad)))
+
+
 def calibrate_video(
     video_path: str,
     out_dir: str,
@@ -239,6 +379,20 @@ def calibrate_video(
 
     # Horizon line: point at Z -> inf, Y = 0 => v_horizon = cy + f * tan(pitch_rad)
     horizon_y_px = (h / 2.0) + focal_px * math.tan(pitch_rad)
+    yaw_rad = estimate_hallway_yaw(bg, horizon_y_px, focal_px, pitch_rad)
+
+    # Recompute stump_center_x_m & stump_width_m accounting for camera yaw
+    sx_l, sx_r, _, _ = stump_box
+    stump_cx_px = 0.5 * (sx_l + sx_r)
+    rx = (stump_cx_px - w / 2.0) / focal_px
+    dy_s = 0.5 * cfg.stump_height_m - cfg.camera_height_m
+    cp, sp = math.cos(pitch_rad), math.sin(pitch_rad)
+    cyw, syw = math.cos(yaw_rad), math.sin(yaw_rad)
+    z_s = cfg.camera_to_stumps_m
+    stump_center_x_m = (z_s * (syw + rx * cyw * cp) + rx * dy_s * sp) / (cyw - rx * syw * cp)
+    z1_stump = stump_center_x_m * syw + z_s * cyw
+    z_cam_stump = z1_stump * cp + dy_s * sp
+    stump_width_m = (sx_r - sx_l) * z_cam_stump / (focal_px * max(0.5, cyw))
 
     cal = CalibrationResult(
         width=w,
@@ -258,6 +412,7 @@ def calibrate_video(
         stump_width_m=stump_width_m,
         stump_center_x_m=stump_center_x_m,
         horizon_y_px=horizon_y_px,
+        yaw_rad=yaw_rad,
     )
 
     # Save calibration JSON + background image + debug visualization
@@ -294,7 +449,7 @@ def calibrate_video(
     info_lines = [
         f"Res: {w}x{h} @ {fps:.2f} fps",
         f"Stumps px: ({cal.stump_x_left:.0f},{cal.stump_y_top:.0f})-({cal.stump_x_right:.0f},{cal.stump_y_bottom:.0f}) h={cal.stump_y_bottom-cal.stump_y_top:.1f}px",
-        f"Focal: {focal_px:.1f} px | Pitch: {math.degrees(pitch_rad):.2f} deg",
+        f"Focal: {focal_px:.1f} px | Pitch: {math.degrees(pitch_rad):.2f} deg | Yaw: {math.degrees(yaw_rad):+.2f} deg",
         f"Stump width est: {stump_width_m*100:.1f} cm | Ball diam @ stumps: {2*cal.apparent_radius_px(cfg.camera_to_stumps_m, cfg.ball_radius_m):.1f} px",
     ]
     for i, line in enumerate(info_lines):
@@ -303,6 +458,113 @@ def calibrate_video(
 
     cv2.imwrite(str(out / "calibration_debug.jpg"), vis)
     return cal, bg
+
+
+def is_batsman_present(
+    video_path: str,
+    frame_idx: int,
+    bg: np.ndarray,
+    cal: CalibrationResult,
+    threshold_frac: float = 0.06,
+) -> bool:
+    """Check whether a batsman is standing in the crease ROI around/above the stumps at frame_idx."""
+    h, w = bg.shape[:2]
+    sh = max(40.0, cal.stump_y_bottom - cal.stump_y_top)
+    x0 = max(0, int(cal.stump_x_left - 1.5 * sh))
+    x1 = min(w, int(cal.stump_x_right + 1.5 * sh))
+    y0 = max(0, int(cal.stump_y_top - 2.5 * sh))
+    y1 = min(h, int(cal.stump_y_bottom))
+    if x1 <= x0 or y1 <= y0:
+        return True
+
+    try:
+        raw = subprocess.check_output(
+            [
+                "ffmpeg", "-v", "error",
+                "-ss", f"{max(0, frame_idx) / cal.fps:.4f}",
+                "-i", video_path,
+                "-frames:v", "1",
+                "-f", "rawvideo", "-pix_fmt", "bgr24",
+                "-",
+            ]
+        )
+        if len(raw) < w * h * 3:
+            return True
+        frame = ensure_portrait(np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3)))
+    except Exception:
+        return True
+
+    diff = cv2.absdiff(frame[y0:y1, x0:x1], bg[y0:y1, x0:x1])
+    max_d = cv2.max(diff[:, :, 0], cv2.max(diff[:, :, 1], diff[:, :, 2]))
+    changed_frac = float(np.mean(max_d > 28))
+    return changed_frac >= threshold_frac
+
+
+def refine_yaw_from_calibration_balls(
+    video_path: str,
+    bg: np.ndarray,
+    cal: CalibrationResult,
+    deliveries: list,
+    cfg: SetupConfig,
+    out_dir: str,
+) -> Tuple[CalibrationResult, int]:
+    """Auto-detect 1-2 leading no-batsman deliveries and lock camera yaw assuming straight, zero-spin balls.
+
+    Returns (updated_cal, num_calibration_balls_used). If no leading no-batsman balls exist,
+    returns (cal, 0) unchanged.
+    """
+    from scipy.optimize import minimize_scalar
+    from physics import fit_3d_trajectory
+
+    cal_balls = []
+    for d in deliveries[:2]:
+        if is_batsman_present(video_path, d.start_frame, bg, cal):
+            break
+        cal_balls.append(d)
+
+    if not cal_balls:
+        return cal, 0
+
+    # Verify each calibration ball produces a clean 3D trajectory
+    usable = []
+    for d in cal_balls:
+        tr = fit_3d_trajectory(d, cal, cfg, batter_hand="RHB", audio=None)
+        if tr is not None and tr.reproj_err_px < 22.0 and len(tr.curve) >= 5:
+            usable.append(d)
+    if not usable:
+        return cal, 0
+
+    def _straightness_loss(yaw_try: float) -> float:
+        c_try = cal.with_yaw(yaw_try)
+        loss = 0.0
+        for d in usable:
+            tr = fit_3d_trajectory(d, c_try, cfg, batter_hand="RHB", audio=None)
+            if tr is None:
+                return 1e6
+            # Assume straight, zero-spin ball: dX/dZ == 0 across release -> bounce -> stumps
+            p0 = tr.curve[0]
+            if tr.bounce_point is not None and tr.bounce_point.z > p0.z + 0.5:
+                slope_pre = (tr.bounce_point.x - p0.x) / (tr.bounce_point.z - p0.z)
+                dz_post = max(0.5, c_try.camera_to_stumps_m - tr.bounce_point.z)
+                x_stump_abs = c_try.stump_center_x_m + tr.stump_x_m
+                slope_post = (x_stump_abs - tr.bounce_point.x) / dz_post
+                loss += slope_pre * slope_pre + slope_post * slope_post
+            else:
+                x_stump_abs = c_try.stump_center_x_m + tr.stump_x_m
+                dz = max(1.0, c_try.camera_to_stumps_m - p0.z)
+                slope = (x_stump_abs - p0.x) / dz
+                loss += 2.0 * slope * slope
+        return loss / len(usable)
+
+    lo = max(-0.21, cal.yaw_rad - 0.14)
+    hi = min(0.21, cal.yaw_rad + 0.14)
+    res = minimize_scalar(_straightness_loss, bounds=(lo, hi), method="bounded", options={"xatol": 1e-4})
+    if not res.success:
+        return cal, 0
+
+    new_cal = cal.with_yaw(float(res.x))
+    (Path(out_dir) / "calibration.json").write_text(json.dumps(asdict(new_cal), indent=2))
+    return new_cal, len(usable)
 
 
 if __name__ == "__main__":

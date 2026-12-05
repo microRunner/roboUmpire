@@ -111,8 +111,8 @@ def analyze_ultraedge(
     # Classification:
     # - Sharp wooden bat strike in indoor hallway: peak >= 0.30 and high-freq RMS >= 0.020
     # - Floor bounce is ~0.18 peak / ~0.008 hp_rms; soft pad/leg is lower high-freq RMS
-    # - No contact / occlusion without deflection (like wide ball hitting far door): very low peak
-    if impact_reason != "deflection" and best_peak < 0.15:
+    # - No contact / dead-silent room noise (or occlusion without deflection)
+    if (impact_reason != "deflection" and best_peak < 0.15) or (best_peak < 0.025 and best_hp_rms < 0.0015):
         return UltraEdgeResult(False, "NO CONTACT", best_peak, best_hp_rms, snr, spike_offset_ms, waveform)
 
     bat_hit = (best_peak >= 0.30 and best_hp_rms >= 0.020)

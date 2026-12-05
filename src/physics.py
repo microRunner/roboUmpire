@@ -76,11 +76,15 @@ def _project_vec(cal: CalibrationResult, x: np.ndarray, y: np.ndarray, z: np.nda
     dx = x
     dy = y - cal.camera_height_m
     dz = z
+    cyw = math.cos(cal.yaw_rad)
+    syw = math.sin(cal.yaw_rad)
+    x1 = dx * cyw - dz * syw
+    z1 = dx * syw + dz * cyw
     ct = math.cos(cal.pitch_rad)
     st = math.sin(cal.pitch_rad)
-    xc = dx
-    zc = dz * ct + dy * st
-    yc = -dy * ct + dz * st
+    xc = x1
+    zc = z1 * ct + dy * st
+    yc = -dy * ct + z1 * st
     zc_safe = np.maximum(zc, 0.05)
     u = cal.cx + cal.focal_px * (xc / zc_safe)
     v = cal.cy + cal.focal_px * (yc / zc_safe)
@@ -88,18 +92,18 @@ def _project_vec(cal: CalibrationResult, x: np.ndarray, y: np.ndarray, z: np.nda
 
 
 def _unproject_at_z(cal: CalibrationResult, u: float, v: float, z: float) -> Tuple[float, float]:
-    """Given pixel (u, v) and world Z, solve world (X, Y)."""
+    """Given pixel (u, v) and world Z, solve world (X, Y) accounting for pitch and yaw."""
     rx = (u - cal.cx) / cal.focal_px
     ry = (v - cal.cy) / cal.focal_px
     ct = math.cos(cal.pitch_rad)
     st = math.sin(cal.pitch_rad)
-    # From: ry = (-dy*ct + dz*st) / (dz*ct + dy*st)
-    # Solve for dy: ry*(dz*ct + dy*st) = -dy*ct + dz*st
-    # dy * (ct + ry*st) = dz * (st - ry*ct)
-    dy = z * (st - ry * ct) / (ct + ry * st)
-    y = dy + cal.camera_height_m
-    zc = z * ct + dy * st
-    x = rx * zc
+    cyw = math.cos(cal.yaw_rad)
+    syw = math.sin(cal.yaw_rad)
+    z1_unit = ry * st + ct
+    denom = -rx * syw + z1_unit * cyw
+    s = z / (denom if abs(denom) > 1e-6 else 1e-6)
+    x = (rx * cyw + z1_unit * syw) * s
+    y = cal.camera_height_m + (-ry * ct + st) * s
     return x, y
 
 
@@ -127,8 +131,11 @@ def evaluate_lbw(
     half_w = cal.stump_width_m / 2.0
     r_ball = cfg.ball_radius_m
 
-    # 0. ULTRAEDGE (BAT vs PAD/LEG)
-    if ultraedge is None:
+    # 0. ULTRAEDGE (BAT vs PAD/LEG) + no-contact check if ball passed batter all the way to stumps
+    if impact_z_m >= cal.camera_to_stumps_m - 0.15:
+        ue_label = "NO CONTACT"
+        ue_status = "NOT_OUT"
+    elif ultraedge is None:
         ue_label = "NO AUDIO"
         ue_status = "OUT"
     elif ultraedge.contact_type == "BAT HIT":

@@ -2,7 +2,9 @@
 
 import json
 import math
+import queue
 import subprocess
+import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -35,12 +37,18 @@ class DeliveryTrack:
     impact_reason: str = "none"        # "deflection", "occlusion", or "reached_stumps"
 
 
+_KERNEL_OPEN = np.ones((2, 2), np.uint8)
+_KERNEL_CLOSE = np.ones((3, 3), np.uint8)
+_HSV_LOW = np.array([18, 35, 75], dtype=np.uint8)
+_HSV_HIGH = np.array([48, 255, 255], dtype=np.uint8)
+
+
 def yellow_ball_mask(bgr: np.ndarray) -> np.ndarray:
     """Return binary mask of optic-yellow tennis ball pixels (works on dark door & bright glass)."""
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
     # Broad optic-yellow/lime hue range (20..48 in OpenCV 0..179 scale)
     # Kept below neon-green stump hue (~55..75)
-    hsv_mask = cv2.inRange(hsv, np.array([18, 35, 75]), np.array([48, 255, 255]))
+    hsv_mask = cv2.inRange(hsv, _HSV_LOW, _HSV_HIGH)
 
     # Yellow-ness check in BGR: both G and R notably exceed B
     b = bgr[:, :, 0].astype(np.int16)
@@ -48,8 +56,13 @@ def yellow_ball_mask(bgr: np.ndarray) -> np.ndarray:
     r = bgr[:, :, 2].astype(np.int16)
     bgr_yellow = ((g - b) > 16) & ((r - b) > 10) & ((g - r) > -25) & ((g - r) < 55)
 
-    mask = cv2.bitwise_and(hsv_mask, (bgr_yellow.astype(np.uint8) * 255))
-    return mask
+    return cv2.bitwise_and(hsv_mask, bgr_yellow.view(np.uint8) * 255)
+
+
+def _max_channel_absdiff(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Exact channel-wise max(|a - b|) using fast OpenCV SIMD ops."""
+    d = cv2.absdiff(a, b)
+    return cv2.max(d[:, :, 0], cv2.max(d[:, :, 1], d[:, :, 2]))
 
 
 def detect_candidates_in_frame(
@@ -60,14 +73,30 @@ def detect_candidates_in_frame(
     cal: CalibrationResult,
 ) -> List[Tuple[float, float, float, float, float]]:
     """Find yellow moving ball candidates: returns list of (u_full, v_full, r_perp_full, area_full, score)."""
-    diff_bg = np.max(cv2.absdiff(frame_small, bg_small), axis=2)
-    diff_prev = np.max(cv2.absdiff(frame_small, prev_small), axis=2)
-    motion = ((diff_bg > 20) & (diff_prev > 12)).astype(np.uint8) * 255
+    diff_bg = _max_channel_absdiff(frame_small, bg_small)
+    diff_prev = _max_channel_absdiff(frame_small, prev_small)
+    m_bg = cv2.threshold(diff_bg, 20, 255, cv2.THRESH_BINARY)[1]
+    m_prev = cv2.threshold(diff_prev, 12, 255, cv2.THRESH_BINARY)[1]
+    motion = cv2.bitwise_and(m_bg, m_prev)
 
-    ymask = yellow_ball_mask(frame_small)
-    combined = cv2.bitwise_and(motion, ymask)
-    combined = cv2.morphologyEx(combined, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
-    combined = cv2.morphologyEx(combined, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    # Exact ROI optimization: combined = motion & ymask is guaranteed 0 outside motion's bounding box
+    if cv2.countNonZero(motion) < 8:
+        return []
+    mx, my, mw, mh = cv2.boundingRect(motion)
+    fh, fw = frame_small.shape[:2]
+    rx0 = max(0, mx - 2)
+    ry0 = max(0, my - 2)
+    rx1 = min(fw, mx + mw + 2)
+    ry1 = min(fh, my + mh + 2)
+
+    roi_frame = frame_small[ry0:ry1, rx0:rx1]
+    roi_motion = motion[ry0:ry1, rx0:rx1]
+    ymask = yellow_ball_mask(roi_frame)
+    combined = cv2.bitwise_and(roi_motion, ymask)
+    if cv2.countNonZero(combined) < 8:
+        return []
+    combined = cv2.morphologyEx(combined, cv2.MORPH_OPEN, _KERNEL_OPEN)
+    combined = cv2.morphologyEx(combined, cv2.MORPH_CLOSE, _KERNEL_CLOSE)
 
     contours, _ = cv2.findContours(combined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     inv_scale = 1.0 / scale
@@ -85,8 +114,8 @@ def detect_candidates_in_frame(
         M = cv2.moments(cnt)
         if M["m00"] <= 0:
             continue
-        cx_f = (M["m10"] / M["m00"]) * inv_scale
-        cy_f = (M["m01"] / M["m00"]) * inv_scale
+        cx_f = (M["m10"] / M["m00"] + rx0) * inv_scale
+        cy_f = (M["m01"] / M["m00"] + ry0) * inv_scale
 
         # Perpendicular radius = half of minor axis of rotated min-area rectangle
         (_, _), (rw, rh), _ = cv2.minAreaRect(cnt)
@@ -95,7 +124,7 @@ def detect_candidates_in_frame(
             continue
 
         # Color quality score: mean (G - B) inside bounding crop
-        crop = frame_small[by : by + bh, bx : bx + bw]
+        crop = roi_frame[by : by + bh, bx : bx + bw]
         crop_m = combined[by : by + bh, bx : bx + bw]
         mean_bgr = cv2.mean(crop, mask=crop_m)
         yellow_strength = (mean_bgr[1] - mean_bgr[0]) + 0.5 * (mean_bgr[2] - mean_bgr[0])
@@ -147,6 +176,22 @@ def scan_and_track_deliveries(
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=w_s * h_s * 3 * 4)
     frame_bytes = w_s * h_s * 3
 
+    # Prefetch decoded frames in a background thread to overlap FFmpeg decode with OpenCV tracking
+    frame_q: "queue.Queue[Optional[np.ndarray]]" = queue.Queue(maxsize=16)
+
+    def _reader() -> None:
+        try:
+            while True:
+                raw = proc.stdout.read(frame_bytes)
+                if len(raw) < frame_bytes:
+                    break
+                frame_q.put(np.frombuffer(raw, dtype=np.uint8).reshape((h_s, w_s, 3)))
+        finally:
+            frame_q.put(None)
+
+    reader_t = threading.Thread(target=_reader, daemon=True)
+    reader_t.start()
+
     active_tracks: List[List[BallDetection]] = []
     finished_tracks: List[List[BallDetection]] = []
 
@@ -155,10 +200,9 @@ def scan_and_track_deliveries(
 
     try:
         while True:
-            raw = proc.stdout.read(frame_bytes)
-            if len(raw) < frame_bytes:
+            frame_small = frame_q.get()
+            if frame_small is None:
                 break
-            frame_small = np.frombuffer(raw, dtype=np.uint8).reshape((h_s, w_s, 3))
 
             if prev_small is not None:
                 cands = detect_candidates_in_frame(frame_small, prev_small, bg_small, scale, cal)
@@ -235,7 +279,7 @@ def scan_and_track_deliveries(
             and r_start >= 15.0
             and r_start > r_mid * 1.2
             and v_drop > 200.0
-            and v_max > cal.height * 0.75
+            and v_max > min(cal.height * 0.75, cal.stump_y_bottom - 40.0)
         ):
             if deliveries and trk[0].frame_idx < deliveries[-1].end_frame + 30:
                 if len(trk) > len(deliveries[-1].detections):
@@ -268,11 +312,12 @@ def detect_bounce_and_impact(delivery: DeliveryTrack, cal: CalibrationResult) ->
     if n < 6:
         return
 
-    # 1. Detect FIRST floor bounce: local maximum in v near the floor (v >= 0.78 * H)
+    # 1. Detect FIRST floor bounce: local maximum in v near the floor (anchored to stump base)
     # with strong downward motion before and upward reversal immediately after.
+    floor_min_v = cal.stump_y_bottom - 15.0
     first_bounce = None
     for i in range(5, min(n - 2, 55)):
-        if dets[i].v < cal.height * 0.78:
+        if dets[i].v < floor_min_v:
             continue
         if dets[i].v >= dets[i - 1].v and dets[i].v >= dets[i + 1].v:
             dv_before = (dets[i].v - dets[max(0, i - 3)].v) / max(1, dets[i].frame_idx - dets[max(0, i - 3)].frame_idx)
@@ -320,7 +365,7 @@ def detect_bounce_and_impact(delivery: DeliveryTrack, cal: CalibrationResult) ->
             du_f2 = (dets[i + 2].u - p_curr.u) / dt_f2
             du_jump2 = abs(du_f2 - du_b2)
 
-        if du_jump > 6.5 or du_jump2 > 4.2 or dv_jump > 11.0 or dr_next > 3.5:
+        if du_jump > 6.5 or du_jump2 > 3.6 or abs(dv_jump) > 11.0 or dr_next > 3.5:
             impact_idx = i
             reason = "deflection"
             break
