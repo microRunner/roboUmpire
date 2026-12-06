@@ -11,14 +11,12 @@ import sys
 import tempfile
 import uuid
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
-import google.auth
-import google.auth.transport.requests
-from google.cloud import storage
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 BUCKET_NAME = os.environ.get("BUCKET_NAME", "")
+LOCAL_DATA_DIR = Path(os.environ.get("LOCAL_DATA_DIR", str(Path(__file__).resolve().parent.parent / "local_jobs")))
 PASSCODE = os.environ.get("ROBOUMPIRE_PASSCODE", "")
 
 app = FastAPI(title="roboUmpire Cloud")
@@ -26,16 +24,31 @@ app = FastAPI(title="roboUmpire Cloud")
 _storage_client = None
 
 
+def _is_local() -> bool:
+    return not bool(BUCKET_NAME)
+
+
+def _local_job_dir(job_id: str) -> Path:
+    d = LOCAL_DATA_DIR / job_id
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def _get_bucket():
     global _storage_client
     if not BUCKET_NAME:
         raise HTTPException(status_code=500, detail="BUCKET_NAME environment variable is not configured.")
     if _storage_client is None:
+        from google.cloud import storage
+
         _storage_client = storage.Client()
     return _storage_client.bucket(BUCKET_NAME)
 
 
 def _signed_url(blob, method: str = "GET", content_type: str | None = None, minutes: int = 30) -> str:
+    import google.auth
+    import google.auth.transport.requests
+
     creds, _ = google.auth.default()
     auth_req = google.auth.transport.requests.Request()
     creds.refresh(auth_req)
@@ -328,33 +341,58 @@ def index():
 @app.post("/api/upload-url")
 def create_upload_url(req: UploadUrlRequest):
     _check_passcode(req.passcode)
-    bucket = _get_bucket()
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     job_id = f"{stamp}-{uuid.uuid4().hex[:6]}"
+    if _is_local():
+        _local_job_dir(job_id)
+        return {"job_id": job_id, "upload_url": f"/api/local-upload/{job_id}", "content_type": req.content_type}
+    bucket = _get_bucket()
     blob = bucket.blob(f"jobs/{job_id}/input.mp4")
     url = _signed_url(blob, method="PUT", content_type=req.content_type, minutes=30)
     return {"job_id": job_id, "upload_url": url, "content_type": req.content_type}
+
+
+@app.put("/api/local-upload/{job_id}")
+async def local_upload(job_id: str, request: Request):
+    if not _is_local():
+        raise HTTPException(status_code=404, detail="Not available in cloud mode.")
+    _validate_job_id(job_id)
+    dest = _local_job_dir(job_id) / "input.mp4"
+    with dest.open("wb") as f:
+        async for chunk in request.stream():
+            f.write(chunk)
+    return {"ok": True}
 
 
 @app.post("/api/jobs/{job_id}/process")
 def process_job(job_id: str, req: ProcessRequest):
     _check_passcode(req.passcode)
     _validate_job_id(job_id)
-    bucket = _get_bucket()
+    local_mode = _is_local()
+    bucket = None if local_mode else _get_bucket()
 
     def stream():
-        workdir = Path(tempfile.mkdtemp(prefix=f"roboumpire_{job_id}_"))
+        workdir = None if local_mode else Path(tempfile.mkdtemp(prefix=f"roboumpire_{job_id}_"))
         try:
-            in_video = workdir / "input.mp4"
-            out_dir = workdir / "output"
-            out_dir.mkdir()
+            if local_mode:
+                out_dir = _local_job_dir(job_id)
+                in_video = out_dir / "input.mp4"
+                if not in_video.exists():
+                    yield json.dumps({"error": "Uploaded video not found locally."}) + "\n"
+                    return
+                yield json.dumps({"log": "Starting local pipeline...", "progress": 55}) + "\n"
+            else:
+                assert workdir is not None and bucket is not None
+                in_video = workdir / "input.mp4"
+                out_dir = workdir / "output"
+                out_dir.mkdir()
 
-            yield json.dumps({"log": "Downloading uploaded video...", "progress": 55}) + "\n"
-            in_blob = bucket.blob(f"jobs/{job_id}/input.mp4")
-            if not in_blob.exists():
-                yield json.dumps({"error": "Uploaded video not found in Cloud Storage."}) + "\n"
-                return
-            in_blob.download_to_filename(str(in_video))
+                yield json.dumps({"log": "Downloading uploaded video...", "progress": 55}) + "\n"
+                in_blob = bucket.blob(f"jobs/{job_id}/input.mp4")
+                if not in_blob.exists():
+                    yield json.dumps({"error": "Uploaded video not found in Cloud Storage."}) + "\n"
+                    return
+                in_blob.download_to_filename(str(in_video))
 
             cmd = [
                 sys.executable,
@@ -391,48 +429,58 @@ def process_job(job_id: str, req: ProcessRequest):
                 yield json.dumps({"error": f"Pipeline exited with code {rc}."}) + "\n"
                 return
 
-            yield json.dumps({"log": "Uploading DRS replays to Cloud Storage...", "progress": 93}) + "\n"
-            upload_exts = {".mp4", ".png", ".html", ".json", ".jpg"}
-            for f in sorted(out_dir.iterdir()):
-                if f.is_file() and f.suffix.lower() in upload_exts:
-                    b = bucket.blob(f"jobs/{job_id}/{f.name}")
-                    b.upload_from_filename(str(f))
-
             trajs_file = out_dir / "trajectories.json"
             n_deliv = len(json.loads(trajs_file.read_text())) if trajs_file.exists() else 0
-            meta_blob = bucket.blob(f"jobs/{job_id}/meta.json")
-            meta_blob.upload_from_string(
-                json.dumps(
-                    {
-                        "job_id": job_id,
-                        "deliveries": n_deliv,
-                        "batter": req.batter,
-                        "distance_ft": req.distance_ft,
-                        "stump_in": req.stump_in,
-                    }
-                ),
-                content_type="application/json",
-            )
+            meta = {
+                "job_id": job_id,
+                "deliveries": n_deliv,
+                "batter": req.batter,
+                "distance_ft": req.distance_ft,
+                "stump_in": req.stump_in,
+            }
+
+            if local_mode:
+                (out_dir / "meta.json").write_text(json.dumps(meta))
+            else:
+                assert bucket is not None
+                yield json.dumps({"log": "Uploading DRS replays to Cloud Storage...", "progress": 93}) + "\n"
+                upload_exts = {".mp4", ".png", ".html", ".json", ".jpg"}
+                for f in sorted(out_dir.iterdir()):
+                    if f.is_file() and f.suffix.lower() in upload_exts:
+                        b = bucket.blob(f"jobs/{job_id}/{f.name}")
+                        b.upload_from_filename(str(f))
+
+                meta_blob = bucket.blob(f"jobs/{job_id}/meta.json")
+                meta_blob.upload_from_string(json.dumps(meta), content_type="application/json")
 
             yield json.dumps({"progress": 100, "viewer_url": f"/jobs/{job_id}/viewer.html"}) + "\n"
         except Exception as exc:
             yield json.dumps({"error": str(exc)}) + "\n"
         finally:
-            shutil.rmtree(workdir, ignore_errors=True)
+            if workdir is not None:
+                shutil.rmtree(workdir, ignore_errors=True)
 
     return StreamingResponse(stream(), media_type="application/x-ndjson")
 
 
 @app.get("/api/sessions")
 def list_sessions():
-    bucket = _get_bucket()
     sessions = []
-    for blob in bucket.list_blobs(prefix="jobs/"):
-        if blob.name.endswith("/meta.json"):
-            try:
-                sessions.append(json.loads(blob.download_as_text()))
-            except Exception:
-                pass
+    if _is_local():
+        if LOCAL_DATA_DIR.exists():
+            for meta_file in LOCAL_DATA_DIR.glob("*/meta.json"):
+                try:
+                    sessions.append(json.loads(meta_file.read_text()))
+                except Exception:
+                    pass
+    else:
+        bucket = _get_bucket()
+        for blob in bucket.list_blobs(prefix="jobs/"):
+            if blob.name.endswith("/meta.json"):
+                try:
+                    sessions.append(json.loads(blob.download_as_text()))
+                except Exception:
+                    pass
     sessions.sort(key=lambda s: s.get("job_id", ""), reverse=True)
     return {"sessions": sessions[:20]}
 
@@ -440,11 +488,17 @@ def list_sessions():
 @app.get("/jobs/{job_id}/viewer.html", response_class=HTMLResponse)
 def get_viewer(job_id: str):
     _validate_job_id(job_id)
-    bucket = _get_bucket()
-    blob = bucket.blob(f"jobs/{job_id}/viewer.html")
-    if not blob.exists():
-        raise HTTPException(status_code=404, detail="Viewer not found.")
-    html = blob.download_as_text()
+    if _is_local():
+        vfile = LOCAL_DATA_DIR / job_id / "viewer.html"
+        if not vfile.exists():
+            raise HTTPException(status_code=404, detail="Viewer not found.")
+        html = vfile.read_text()
+    else:
+        bucket = _get_bucket()
+        blob = bucket.blob(f"jobs/{job_id}/viewer.html")
+        if not blob.exists():
+            raise HTTPException(status_code=404, detail="Viewer not found.")
+        html = blob.download_as_text()
     back_link = (
         '<div style="margin-bottom:12px;">'
         '<a href="/" style="color:#8db4ff;text-decoration:none;font-size:14px;font-weight:600;">'
@@ -459,6 +513,11 @@ def get_job_asset(job_id: str, filename: str):
     _validate_job_id(job_id)
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", filename):
         raise HTTPException(status_code=400, detail="Invalid filename.")
+    if _is_local():
+        fpath = LOCAL_DATA_DIR / job_id / filename
+        if not fpath.is_file():
+            raise HTTPException(status_code=404, detail="File not found.")
+        return FileResponse(fpath)
     bucket = _get_bucket()
     blob = bucket.blob(f"jobs/{job_id}/{filename}")
     if not blob.exists():

@@ -75,6 +75,12 @@ python3 -m venv .venv
 ### 3. Watch the replays
 Open `output/viewer.html` in Chrome (or play `output/delivery_XX_hawkeye.mp4` directly).
 
+### Or run the local Web UI (same UI as Cloud Run, 100% offline)
+```bash
+PYTHONPATH=src .venv/bin/uvicorn web:app --host 0.0.0.0 --port 8080
+```
+Then open **http://localhost:8080** in Chrome (uploads and replays are saved locally in `local_jobs/`).
+
 ---
 
 ## Cloud Run Deployment

@@ -7,6 +7,7 @@ __pycache__/
 samples/
 output/
 output_*/
+local_jobs/
 *.mp4
 *.gif
 MEMORY.md
