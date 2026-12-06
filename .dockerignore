@@ -1,0 +1,12 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+.git/
+.gitignore
+samples/
+output/
+output_*/
+*.mp4
+*.gif
+MEMORY.md

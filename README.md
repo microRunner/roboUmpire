@@ -6,7 +6,8 @@
 
 <p align="center">
   <strong>Single-camera AI DRS &amp; LBW ball-tracking engine for indoor cricket.</strong><br/>
-  Monocular 3D Hawk-Eye trajectory projection · Acoustic UltraEdge (bat vs. pad) · Law 36 LBW verdict · Slow-mo broadcast replays.
+  Monocular 3D Hawk-Eye trajectory projection · Acoustic UltraEdge (bat vs. pad) · Law 36 LBW verdict · Slow-mo broadcast replays.<br/><br/>
+  <strong>Live Web App (Cloud Run):</strong> <a href="https://roboumpire-746450216411.us-central1.run.app">https://roboumpire-746450216411.us-central1.run.app</a>
 </p>
 
 ---
@@ -76,6 +77,22 @@ Open `output/viewer.html` in Chrome (or play `output/delivery_XX_hawkeye.mp4` di
 
 ---
 
+## Cloud Run Deployment
+
+The web uploader ([`src/web.py`](src/web.py)) is deployed on Google Cloud Run (`roboumpire-app-2026`, `us-central1`) with direct-to-GCS signed URL uploads and 14-day automatic cleanup:
+
+- **Live URL**: https://roboumpire-746450216411.us-central1.run.app
+
+To redeploy after local changes:
+```bash
+gcloud run deploy roboumpire \
+  --source . \
+  --project roboumpire-app-2026 \
+  --region us-central1
+```
+
+---
+
 ## Project Structure
 
 ```
@@ -90,8 +107,11 @@ roboUmpire/
 │   ├── physics.py           # Monocular 3D parabolic fit & Law 36 LBW engine
 │   ├── render.py            # Slow-mo Hawk-Eye MP4 & diagnostic PNG renderer
 │   ├── make_viewer.py       # Self-contained HTML DRS replay viewer
+│   ├── web.py               # FastAPI mobile uploader & Cloud Run replay server
 │   ├── validate_accuracy.py # Holdout trajectory prediction benchmark
 │   └── run_pipeline.py      # End-to-end CLI entrypoint
+├── Dockerfile               # Cloud Run container (Python 3.11 + ffmpeg)
+├── .dockerignore
 ├── DESIGN.md                # Full technical design & math documentation
 ├── requirements.txt
 └── README.md
