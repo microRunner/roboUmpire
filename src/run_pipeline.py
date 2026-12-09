@@ -15,7 +15,7 @@ from config import DEFAULT_CONFIG, SetupConfig
 from make_viewer import build_viewer
 from physics import fit_3d_trajectory
 from render import render_delivery_replay
-from tracker import BallDetection, DeliveryTrack, save_tracks, scan_and_track_deliveries
+from tracker import BallDetection, DeliveryTrack, detect_bounce_and_impact, save_tracks, scan_and_track_deliveries
 
 
 def main() -> None:
@@ -51,6 +51,8 @@ def main() -> None:
             )
             for rt in raw_tracks
         ]
+        for d in deliveries:
+            detect_bounce_and_impact(d, cal)
     else:
         print("[1/3] Calibrating scene and detecting stumps...")
         cal, bg = calibrate_video(args.video, str(out_dir), cfg)

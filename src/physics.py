@@ -270,6 +270,22 @@ def fit_3d_trajectory(
     pre_dets = used_dets[: b_idx + 1] if (b_idx is not None and b_idx >= 4) else used_dets
     post_dets = used_dets[b_idx:] if (b_idx is not None and b_idx >= 4) else []
 
+    # If the tracker briefly locked onto a glossy floor reflection right at b_idx
+    # (evident by a >45px upward snap-back in 1 frame), exclude the reflection frames
+    # from the pre-bounce anchor and start post_dets after the snap-back.
+    if b_idx is not None and b_idx >= 4 and len(post_dets) >= 2:
+        snap_offset = None
+        for k in range(1, min(len(post_dets), 5)):
+            dv_k = (post_dets[k].v - post_dets[k - 1].v) / max(1, post_dets[k].frame_idx - post_dets[k - 1].frame_idx)
+            if dv_k < -45.0:
+                snap_offset = k
+                break
+        if snap_offset is not None:
+            # Trim trailing reflection frames (where v jumped below stump base) from pre_dets
+            while len(pre_dets) > 5 and pre_dets[-1].v > cal.stump_y_bottom + 25.0:
+                pre_dets = pre_dets[:-1]
+            post_dets = post_dets[snap_offset:]
+
     # --- 1. Fit pre-bounce 3D parabola ---
     t0 = pre_dets[0].time_s
     dt_pre = np.array([d.time_s - t0 for d in pre_dets], dtype=float)
@@ -482,6 +498,30 @@ def fit_3d_trajectory(
         if audio is not None
         else None
     )
+
+    # Kinematic bat-vs-pad check: soft legs/pads absorb energy (dead drop or trickle),
+    # whereas a wooden bat produces a sharp, sustained lateral or upward rebound.
+    if (
+        ue_res is not None
+        and not ue_res.bat_detected
+        and delivery.impact_reason == "deflection"
+        and imp_idx >= 2
+        and imp_idx + 4 < len(dets)
+    ):
+        dt_pre_k = max(1, dets[imp_idx].frame_idx - dets[imp_idx - 2].frame_idx)
+        du_pre_k = (dets[imp_idx].u - dets[imp_idx - 2].u) / dt_pre_k
+        dv_pre_k = (dets[imp_idx].v - dets[imp_idx - 2].v) / dt_pre_k
+
+        post_end = min(len(dets) - 1, imp_idx + 5)
+        dt_post_k = max(1, dets[post_end].frame_idx - dets[imp_idx + 1].frame_idx)
+        if dt_post_k <= 10:
+            du_post_k = (dets[post_end].u - dets[imp_idx + 1].u) / dt_post_k
+            dv_post_k = (dets[post_end].v - dets[imp_idx + 1].v) / dt_post_k
+            d_du = abs(du_post_k - du_pre_k)
+            d_spd = math.hypot(du_post_k - du_pre_k, dv_post_k - dv_pre_k)
+            if (d_du >= 6.5 and abs(du_post_k) >= 5.5) or (dv_post_k <= -6.0 and d_spd >= 10.0):
+                ue_res.bat_detected = True
+                ue_res.contact_type = "BAT HIT"
     lbw_dec = evaluate_lbw(
         pitch_x_m=pitch_x_m,
         pitch_z_m=pitch_z_m,

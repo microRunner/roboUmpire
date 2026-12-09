@@ -82,10 +82,10 @@ def analyze_ultraedge(
         chunk = seg_full[i * bin_size : (i + 1) * bin_size]
         waveform.append(float(np.max(np.abs(chunk))) if len(chunk) > 0 else 0.0)
 
-    # Search tight impact window [-15ms, +45ms] around acoustic-aligned impact time
-    # (accounts for +/-1 frame at 60fps = +/-16.7ms plus impact frame vs next deflection frame)
+    # Search tight impact window [-15ms, +65ms] around acoustic-aligned impact time
+    # (accounts for +/-1-2 frames at 60fps plus impact frame vs next deflection frame)
     s0 = int((t_center - 0.015) * sr)
-    s1 = int((t_center + 0.045) * sr)
+    s1 = int((t_center + 0.065) * sr)
     imp_seg = audio[max(0, s0):min(len(audio), s1)]
     if len(imp_seg) < 10:
         return UltraEdgeResult(False, "NO CONTACT", 0.0, 0.0, 0.0, 0.0, waveform)

@@ -313,23 +313,31 @@ def detect_bounce_and_impact(delivery: DeliveryTrack, cal: CalibrationResult) ->
         return
 
     # 1. Detect FIRST floor bounce: local maximum in v near the floor (anchored to stump base)
-    # with strong downward motion before and upward reversal immediately after.
-    floor_min_v = cal.stump_y_bottom - 15.0
+    # with downward motion before and upward reversal immediately after.
+    floor_min_v = cal.stump_y_bottom - 20.0
     first_bounce = None
-    for i in range(5, min(n - 2, 55)):
+    for i in range(5, min(n - 2, 58)):
         if dets[i].v < floor_min_v:
             continue
         if dets[i].v >= dets[i - 1].v and dets[i].v >= dets[i + 1].v:
-            dv_before = (dets[i].v - dets[max(0, i - 3)].v) / max(1, dets[i].frame_idx - dets[max(0, i - 3)].frame_idx)
+            dv_before = (dets[i].v - dets[max(0, i - 4)].v) / max(1, dets[i].frame_idx - dets[max(0, i - 4)].frame_idx)
             dv_after = (dets[min(n - 1, i + 2)].v - dets[i].v) / max(1, dets[min(n - 1, i + 2)].frame_idx - dets[i].frame_idx)
-            if dv_before > 12.0 and dv_after < -2.0:
+            if dv_before > 5.0 and dv_after < -2.0:
                 first_bounce = i
                 break
 
     delivery.bounce_idx = first_bounce
 
-    # 2. Detect bat/pad/door impact (deflection or occlusion) after bounce
+    # 2. Detect bat/pad/door impact (deflection or occlusion) after bounce.
+    # Skip any floor-reflection snap-back frame immediately after first_bounce
+    # (when tracker briefly locked onto glossy floor reflection and jumps up >45px in 1 frame).
     start_search = (first_bounce + 2) if first_bounce is not None else max(6, n // 2)
+    if first_bounce is not None:
+        for k in range(first_bounce + 1, min(n - 2, first_bounce + 5)):
+            dv_k = (dets[k].v - dets[k - 1].v) / max(1, dets[k].frame_idx - dets[k - 1].frame_idx)
+            if dv_k < -45.0:
+                start_search = max(start_search, k + 2)
+                break
     impact_idx = None
     reason = "end_of_track"
 
