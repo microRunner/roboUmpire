@@ -189,7 +189,7 @@ def extract_clean_background(video_path: str, sample_count: int = 25) -> Tuple[n
             fh, fw = frame.shape[:2]
             roi = frame[int(fh * 0.65):int(fh * 0.88), int(fw * 0.35):int(fw * 0.65)]
             hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-            mask = cv2.inRange(hsv, np.array([35, 90, 70]), np.array([85, 255, 255]))
+            mask = cv2.inRange(hsv, np.array([18, 80, 65]), np.array([85, 255, 255]))
             green_scores.append(int(np.count_nonzero(mask)))
             frames.append(frame)
     else:
@@ -209,7 +209,7 @@ def extract_clean_background(video_path: str, sample_count: int = 25) -> Tuple[n
             fh, fw = frame.shape[:2]
             roi = frame[int(fh * 0.65):int(fh * 0.88), int(fw * 0.35):int(fw * 0.65)]
             hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-            mask = cv2.inRange(hsv, np.array([35, 90, 70]), np.array([85, 255, 255]))
+            mask = cv2.inRange(hsv, np.array([18, 80, 65]), np.array([85, 255, 255]))
             green_scores.append(int(np.count_nonzero(mask)))
             frames.append(frame)
         cap.release()
@@ -228,15 +228,15 @@ def extract_clean_background(video_path: str, sample_count: int = 25) -> Tuple[n
 
 
 def detect_stumps(bg: np.ndarray) -> Tuple[float, float, float, float]:
-    """Auto-detect the neon-green stumps bounding box in full-res portrait coordinates."""
+    """Auto-detect the yellow or neon-green stumps bounding box in full-res portrait coordinates."""
     h, w = bg.shape[:2]
     y0, y1 = int(h * 0.60), int(h * 0.90)
     x0, x1 = int(w * 0.30), int(w * 0.70)
     roi = bg[y0:y1, x0:x1]
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
 
-    # Neon green poles
-    green_mask = cv2.inRange(hsv, np.array([35, 90, 70]), np.array([85, 255, 255]))
+    # Yellow or neon-green poles
+    green_mask = cv2.inRange(hsv, np.array([18, 80, 65]), np.array([85, 255, 255]))
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 7))
     green_mask = cv2.morphologyEx(green_mask, cv2.MORPH_CLOSE, kernel)
     green_mask = cv2.morphologyEx(green_mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
@@ -250,7 +250,7 @@ def detect_stumps(bg: np.ndarray) -> Tuple[float, float, float, float]:
             boxes.append((bx, by, bx + bw, by + bh))
 
     if not boxes:
-        raise RuntimeError("Could not auto-detect neon-green stumps in background frame.")
+        raise RuntimeError("Could not auto-detect yellow or neon-green stumps in background frame.")
 
     # Keep boxes clustered near the largest/tallest pole
     boxes.sort(key=lambda b: (b[3] - b[1]), reverse=True)
