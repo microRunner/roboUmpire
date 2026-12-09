@@ -260,14 +260,33 @@ def scan_and_track_deliveries(
     finished_tracks.extend(active_tracks)
 
     # Filter finished tracks to keep actual bowled deliveries:
-    # - Enters high in frame (v_start < 0.35 * H) from bowler's hand beside camera
-    # - Close to camera at release (r_perp >= 15 px in first 5 detections)
-    # - Drops rapidly downward in first 5 frames (> 200 px)
+    # - Handles bowlers running in front of the camera holding the ball before release
+    #   by finding the release apex (local min v < 0.50*H) right before a rapid downward drop.
+    # - Close to camera at release (r_perp >= 12 px in first 5 post-release detections)
+    # - Drops rapidly downward in first 5 frames (> 140 px)
     # - Shrinks in apparent size as it travels toward stumps
     deliveries: List[DeliveryTrack] = []
-    for trk in finished_tracks:
-        if len(trk) < 12:
+    for raw_trk in finished_tracks:
+        if len(raw_trk) < 12:
             continue
+
+        # Trim any pre-release run-up (e.g. bowler walking in front of lens holding the ball):
+        # find the earliest index k where ball is high in frame (v < 0.50*H) and drops > 140px in next 4 frames.
+        trk = None
+        for k in range(0, len(raw_trk) - 10):
+            vk = raw_trk[k].v
+            if vk >= cal.height * 0.50:
+                continue
+            v_drop_k = raw_trk[min(k + 4, len(raw_trk) - 1)].v - vk
+            if v_drop_k > 140.0:
+                # Step back 1-2 frames if still descending from a higher apex right before k
+                while k > 0 and raw_trk[k - 1].v < raw_trk[k].v and (raw_trk[k].frame_idx - raw_trk[k - 1].frame_idx) <= 2:
+                    k -= 1
+                trk = raw_trk[k:]
+                break
+        if trk is None or len(trk) < 12:
+            continue
+
         r_start = max(d.r_perp for d in trk[:5])
         r_mid = np.median([d.r_perp for d in trk[min(15, len(trk)-4):min(25, len(trk))]])
         v_start = trk[0].v
@@ -275,10 +294,10 @@ def scan_and_track_deliveries(
         v_max = max(d.v for d in trk)
 
         if (
-            v_start < cal.height * 0.35
-            and r_start >= 15.0
-            and r_start > r_mid * 1.2
-            and v_drop > 200.0
+            v_start < cal.height * 0.50
+            and r_start >= 12.0
+            and r_start > r_mid * 1.15
+            and v_drop > 140.0
             and v_max > min(cal.height * 0.75, cal.stump_y_bottom - 40.0)
         ):
             if deliveries and trk[0].frame_idx < deliveries[-1].end_frame + 30:
