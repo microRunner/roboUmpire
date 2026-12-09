@@ -104,7 +104,7 @@ def draw_drs_panel(
         cv2.rectangle(vis, (px, iy0), (px + iw, iy0 + ih), (210, 210, 220), 2)
         cv2.putText(vis, f"STUMP VIEW ({lbw.batter_hand})", (px + 12, iy0 + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (220, 220, 230), 1, cv2.LINE_AA)
 
-        scale_m = 240.0
+        scale_m = min(240.0, 125.0 / max(0.25, cal.stump_height_m))
         cx_in = px + iw // 2
         floor_y = iy0 + ih - 22
         cv2.line(vis, (px + 14, floor_y), (px + iw - 14, floor_y), (120, 120, 130), 2)

@@ -23,7 +23,7 @@ def main() -> None:
     parser.add_argument("video", help="Path to input video (MP4)")
     parser.add_argument("--out", default="output", help="Output directory")
     parser.add_argument("--distance-ft", type=float, default=23.0, help="Camera to stumps distance (feet)")
-    parser.add_argument("--stump-in", type=float, default=18.0, help="Stump height (inches)")
+    parser.add_argument("--stump-in", type=float, default=31.0, help="Stump height (inches)")
     parser.add_argument("--batter", choices=["rhb", "lhb"], default="rhb", help="Batsman handedness (rhb or lhb)")
     parser.add_argument("--skip-scan", action="store_true", help="Reuse existing calibration.json and tracks.json")
     args = parser.parse_args()

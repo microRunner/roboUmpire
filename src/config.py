@@ -10,7 +10,7 @@ INCHES_TO_METERS = 0.0254
 class SetupConfig:
     # Measured hallway geometry
     camera_to_stumps_m: float = 23.0 * FEET_TO_METERS   # 7.0104 m
-    stump_height_m: float = 18.0 * INCHES_TO_METERS     # 0.4572 m
+    stump_height_m: float = 31.0 * INCHES_TO_METERS     # 0.7874 m
     ball_diameter_m: float = 0.067                      # Standard tennis ball ~6.7 cm
     camera_height_m: float = 0.05                       # Phone resting low on floor (~5 cm to lens)
     gravity_mps2: float = 9.81

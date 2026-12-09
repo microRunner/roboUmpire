@@ -90,7 +90,7 @@ class UploadUrlRequest(BaseModel):
 class ProcessRequest(BaseModel):
     batter: str = Field(default="rhb", pattern="^(rhb|lhb)$")
     distance_ft: float = Field(default=23.0, ge=5.0, le=80.0)
-    stump_in: float = Field(default=18.0, ge=6.0, le=40.0)
+    stump_in: float = Field(default=31.0, ge=6.0, le=40.0)
     passcode: str | None = None
 
 
@@ -160,7 +160,7 @@ INDEX_HTML = """<!DOCTYPE html>
       </div>
       <div>
         <label for="stump">Stumps (in)</label>
-        <input type="number" id="stump" value="18" step="0.5" min="6" max="40" />
+        <input type="number" id="stump" value="31" step="0.5" min="6" max="40" />
       </div>
     </div>
 
@@ -275,7 +275,7 @@ goBtn.onclick = async () => {
       body: JSON.stringify({
         batter: document.getElementById('batter').value,
         distance_ft: parseFloat(document.getElementById('dist').value) || 23,
-        stump_in: parseFloat(document.getElementById('stump').value) || 18,
+        stump_in: parseFloat(document.getElementById('stump').value) || 31,
         passcode
       })
     });
