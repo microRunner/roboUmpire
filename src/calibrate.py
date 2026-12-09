@@ -149,6 +149,13 @@ def _probe_video_meta(video_path: str) -> Tuple[int, int, float, float]:
     return w, h, fps, dur
 
 
+def _stump_color_mask(hsv: np.ndarray) -> np.ndarray:
+    """Mask neon-green or bright-yellow stumps while rejecting wood floor reflections."""
+    green = cv2.inRange(hsv, np.array([35, 90, 70]), np.array([85, 255, 255]))
+    yellow = cv2.inRange(hsv, np.array([18, 135, 70]), np.array([35, 255, 255]))
+    return cv2.bitwise_or(green, yellow)
+
+
 def extract_clean_background(video_path: str, sample_count: int = 25) -> Tuple[np.ndarray, float]:
     """Compute a clean static background frame quickly via keyframe-only ffmpeg decode."""
     w, h, fps, dur = _probe_video_meta(video_path)
@@ -189,7 +196,7 @@ def extract_clean_background(video_path: str, sample_count: int = 25) -> Tuple[n
             fh, fw = frame.shape[:2]
             roi = frame[int(fh * 0.65):int(fh * 0.88), int(fw * 0.35):int(fw * 0.65)]
             hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-            mask = cv2.inRange(hsv, np.array([18, 80, 65]), np.array([85, 255, 255]))
+            mask = _stump_color_mask(hsv)
             green_scores.append(int(np.count_nonzero(mask)))
             frames.append(frame)
     else:
@@ -209,7 +216,7 @@ def extract_clean_background(video_path: str, sample_count: int = 25) -> Tuple[n
             fh, fw = frame.shape[:2]
             roi = frame[int(fh * 0.65):int(fh * 0.88), int(fw * 0.35):int(fw * 0.65)]
             hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-            mask = cv2.inRange(hsv, np.array([18, 80, 65]), np.array([85, 255, 255]))
+            mask = _stump_color_mask(hsv)
             green_scores.append(int(np.count_nonzero(mask)))
             frames.append(frame)
         cap.release()
@@ -236,7 +243,7 @@ def detect_stumps(bg: np.ndarray) -> Tuple[float, float, float, float]:
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
 
     # Yellow or neon-green poles
-    green_mask = cv2.inRange(hsv, np.array([18, 80, 65]), np.array([85, 255, 255]))
+    green_mask = _stump_color_mask(hsv)
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 7))
     green_mask = cv2.morphologyEx(green_mask, cv2.MORPH_CLOSE, kernel)
     green_mask = cv2.morphologyEx(green_mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
