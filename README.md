@@ -85,16 +85,23 @@ Then open **http://localhost:8080** in Chrome (uploads and replays are saved loc
 
 ## Cloud Run Deployment
 
-The web uploader ([`src/web.py`](src/web.py)) is deployed on Google Cloud Run (`roboumpire-app-2026`, `us-central1`) with direct-to-GCS signed URL uploads and 14-day automatic cleanup:
+The web uploader ([`src/web.py`](src/web.py)) is deployed on Google Cloud Run (`roboumpire-app-2026`, `us-central1`) with **Google Sign-In**, per-user private GCS isolation (`users/{uid}/jobs/{job_id}/`), direct-to-GCS signed URL uploads, and 14-day automatic cleanup:
 
 - **Live URL**: https://roboumpire-746450216411.us-central1.run.app
+
+### Required Cloud Run environment variables
+- `BUCKET_NAME` — GCS bucket for uploads & replays
+- `GOOGLE_CLIENT_ID` — OAuth 2.0 Web Client ID (Authorized JavaScript origin: `https://roboumpire-746450216411.us-central1.run.app`)
+- `SESSION_SECRET` — Random 32-byte hex secret for signing `HttpOnly` session cookies (`openssl rand -hex 32`)
+- `ROBOUMPIRE_ALLOWED_EMAILS` *(optional)* — Comma-separated email allowlist (omit to allow any Google account with private per-user replays)
 
 To redeploy after local changes:
 ```bash
 gcloud run deploy roboumpire \
   --source . \
   --project roboumpire-app-2026 \
-  --region us-central1
+  --region us-central1 \
+  --update-env-vars "GOOGLE_CLIENT_ID=YOUR_CLIENT_ID.apps.googleusercontent.com,SESSION_SECRET=$(openssl rand -hex 32)"
 ```
 
 ---

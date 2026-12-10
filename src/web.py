@@ -1,23 +1,37 @@
 """Mobile-friendly Cloud Run web uploader & DRS replay server for roboUmpire."""
 
+import base64
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 BUCKET_NAME = os.environ.get("BUCKET_NAME", "")
 LOCAL_DATA_DIR = Path(os.environ.get("LOCAL_DATA_DIR", str(Path(__file__).resolve().parent.parent / "local_jobs")))
 PASSCODE = os.environ.get("ROBOUMPIRE_PASSCODE", "")
+GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
+SESSION_SECRET = os.environ.get("SESSION_SECRET", "").strip() or secrets.token_hex(32)
+ALLOWED_EMAILS = {
+    e.strip().lower()
+    for e in os.environ.get("ROBOUMPIRE_ALLOWED_EMAILS", "").split(",")
+    if e.strip()
+}
+SESSION_COOKIE_NAME = "roboumpire_session"
+SESSION_TTL_SECONDS = 14 * 24 * 3600
 
 app = FastAPI(title="roboUmpire Cloud")
 
@@ -81,6 +95,74 @@ def _validate_job_id(job_id: str) -> None:
         raise HTTPException(status_code=400, detail="Invalid job ID.")
 
 
+def _sign_session(user: dict) -> str:
+    payload = {
+        "uid": user["uid"],
+        "email": user["email"],
+        "name": user.get("name", ""),
+        "exp": int(time.time()) + SESSION_TTL_SECONDS,
+    }
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    sig = hmac.new(SESSION_SECRET.encode("utf-8"), b64.encode("ascii"), hashlib.sha256).digest()
+    sig_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
+    return f"{b64}.{sig_b64}"
+
+
+def _verify_session(cookie_val: str | None) -> dict | None:
+    if not cookie_val or "." not in cookie_val:
+        return None
+    b64, sig_b64 = cookie_val.split(".", 1)
+    expected = hmac.new(SESSION_SECRET.encode("utf-8"), b64.encode("ascii"), hashlib.sha256).digest()
+    expected_b64 = base64.urlsafe_b64encode(expected).decode("ascii").rstrip("=")
+    if not hmac.compare_digest(sig_b64, expected_b64):
+        return None
+    try:
+        padded = b64 + "=" * (-len(b64) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+    except Exception:
+        return None
+    if not isinstance(payload, dict) or payload.get("exp", 0) < time.time():
+        return None
+    uid = str(payload.get("uid", ""))
+    if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", uid):
+        return None
+    return {
+        "uid": uid,
+        "email": str(payload.get("email", "")),
+        "name": str(payload.get("name", "")),
+    }
+
+
+def _get_current_user(request: Request) -> dict | None:
+    if _is_local():
+        return None
+    return _verify_session(request.cookies.get(SESSION_COOKIE_NAME))
+
+
+def _require_user(request: Request) -> dict | None:
+    """Return None in local mode; require a valid signed-in Google user in cloud mode."""
+    if _is_local():
+        return None
+    if not GOOGLE_CLIENT_ID:
+        raise HTTPException(
+            status_code=503,
+            detail="Cloud authentication is not configured (GOOGLE_CLIENT_ID missing).",
+        )
+    user = _get_current_user(request)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Please sign in with Google first.")
+    return user
+
+
+def _gcs_job_prefix(uid: str, job_id: str) -> str:
+    return f"users/{uid}/jobs/{job_id}"
+
+
+class GoogleAuthRequest(BaseModel):
+    credential: str
+
+
 class UploadUrlRequest(BaseModel):
     filename: str = "video.mp4"
     content_type: str = "video/mp4"
@@ -135,13 +217,42 @@ INDEX_HTML = """<!DOCTYPE html>
   .sess-item:hover { border-color: #4f86f7; }
   .pill { background: #24304a; color: #8db4ff; padding: 3px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; }
   .err { color: #ff6b6b; }
+  .user-bar {
+    display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    background: #181c26; border: 1px solid #2b3042; border-radius: 12px;
+    padding: 10px 14px; margin-bottom: 16px; font-size: 13px; color: #b7c0d4;
+  }
+  .user-bar strong { color: #eef1f7; }
+  button.ghost {
+    background: transparent; color: #9aa5be; border: 1px solid #32384c;
+    border-radius: 8px; padding: 6px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  button.ghost:hover { border-color: #6b7aa1; color: #eef1f7; }
+  .auth-card { text-align: center; padding: 28px 18px; }
+  .auth-card p { color: #9aa5be; font-size: 14px; margin: 0 0 18px; }
+  #googleBtnWrap { display: flex; justify-content: center; min-height: 44px; }
+  .hidden { display: none !important; }
 </style>
+__GSI_SCRIPT__
 </head>
 <body>
 <div class="wrap">
   <h1>roboUmpire</h1>
   <p class="sub">Upload a 60 fps hallway cricket video to generate slow-mo Hawk-Eye &amp; DRS LBW replays.</p>
 
+  <div class="user-bar hidden" id="userBar">
+    <span>Signed in as <strong id="userLabel"></strong></span>
+    <button class="ghost" id="signOutBtn">Sign out</button>
+  </div>
+
+  <div class="card auth-card hidden" id="authCard">
+    <h2 style="margin:0 0 8px;font-size:18px;">Sign in to continue</h2>
+    <p>Your uploaded cricket videos and DRS replays are private to your Google account.</p>
+    <div id="googleBtnWrap"></div>
+    <div class="status err" id="authErr"></div>
+  </div>
+
+  <div id="appMain" class="__APP_MAIN_CLASS__">
   <div class="card">
     <label for="file">Cricket Video (MP4 / MOV)</label>
     <input type="file" id="file" accept="video/*" />
@@ -176,12 +287,17 @@ INDEX_HTML = """<!DOCTYPE html>
   </div>
 
   <div class="card sessions">
-    <h2>Recent Replays</h2>
+    <h2 id="sessHeading">Recent Replays</h2>
     <div id="sessList" class="status">Loading...</div>
+  </div>
   </div>
 </div>
 
 <script>
+const IS_LOCAL = __IS_LOCAL_JSON__;
+const GOOGLE_CLIENT_ID = __GOOGLE_CLIENT_ID_JSON__;
+let CURRENT_USER = __INITIAL_USER_JSON__;
+
 const fileEl = document.getElementById('file');
 const goBtn = document.getElementById('goBtn');
 const progWrap = document.getElementById('progWrap');
@@ -189,6 +305,85 @@ const barFill = document.getElementById('barFill');
 const statusTxt = document.getElementById('statusTxt');
 const logBox = document.getElementById('logBox');
 const passEl = document.getElementById('passcode');
+const authCard = document.getElementById('authCard');
+const authErr = document.getElementById('authErr');
+const appMain = document.getElementById('appMain');
+const userBar = document.getElementById('userBar');
+const userLabel = document.getElementById('userLabel');
+const signOutBtn = document.getElementById('signOutBtn');
+const sessHeading = document.getElementById('sessHeading');
+
+function renderAuthState() {
+  if (IS_LOCAL) {
+    authCard.classList.add('hidden');
+    userBar.classList.add('hidden');
+    appMain.classList.remove('hidden');
+    loadSessions();
+    return;
+  }
+  sessHeading.textContent = 'My Recent Replays';
+  if (CURRENT_USER) {
+    userLabel.textContent = CURRENT_USER.name ? `${CURRENT_USER.name} (${CURRENT_USER.email})` : CURRENT_USER.email;
+    userBar.classList.remove('hidden');
+    authCard.classList.add('hidden');
+    appMain.classList.remove('hidden');
+    loadSessions();
+  } else {
+    userBar.classList.add('hidden');
+    appMain.classList.add('hidden');
+    authCard.classList.remove('hidden');
+    initGoogleButton();
+  }
+}
+
+async function handleGoogleCredential(response) {
+  authErr.textContent = '';
+  try {
+    const r = await fetch('/api/auth/google', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ credential: response.credential })
+    });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || 'Sign-in failed');
+    CURRENT_USER = data.user;
+    renderAuthState();
+  } catch (e) {
+    authErr.textContent = e.message;
+  }
+}
+
+function initGoogleButton() {
+  if (!GOOGLE_CLIENT_ID) {
+    authErr.textContent = 'Google Sign-In is not configured on this server (missing GOOGLE_CLIENT_ID).';
+    return;
+  }
+  if (!window.google || !google.accounts || !google.accounts.id) {
+    setTimeout(initGoogleButton, 150);
+    return;
+  }
+  google.accounts.id.initialize({
+    client_id: GOOGLE_CLIENT_ID,
+    callback: handleGoogleCredential,
+  });
+  const wrap = document.getElementById('googleBtnWrap');
+  wrap.innerHTML = '';
+  google.accounts.id.renderButton(wrap, {
+    theme: 'filled_blue',
+    size: 'large',
+    shape: 'pill',
+    text: 'signin_with',
+    width: 260,
+  });
+}
+
+if (signOutBtn) {
+  signOutBtn.onclick = async () => {
+    await fetch('/api/auth/logout', { method: 'POST' });
+    CURRENT_USER = null;
+    renderAuthState();
+  };
+}
 
 function setStatus(msg, isErr) {
   statusTxt.textContent = msg;
@@ -315,7 +510,7 @@ goBtn.onclick = async () => {
   }
 };
 
-loadSessions();
+renderAuthState();
 </script>
 </body>
 </html>
@@ -328,26 +523,106 @@ def healthz():
 
 
 @app.get("/", response_class=HTMLResponse)
-def index():
+def index(request: Request):
+    local_mode = _is_local()
+    user = None if local_mode else _get_current_user(request)
     pass_html = (
         '<label for="passcode">Passcode</label>'
         '<input type="password" id="passcode" placeholder="Enter passcode" />'
         if PASSCODE
         else ""
     )
-    return INDEX_HTML.replace("__PASSCODE_FIELD__", pass_html)
+    gsi_script = (
+        ""
+        if local_mode
+        else '<script src="https://accounts.google.com/gsi/client" async defer></script>'
+    )
+    app_main_class = "" if (local_mode or user is not None) else "hidden"
+    html = (
+        INDEX_HTML
+        .replace("__PASSCODE_FIELD__", pass_html)
+        .replace("__GSI_SCRIPT__", gsi_script)
+        .replace("__APP_MAIN_CLASS__", app_main_class)
+        .replace("__IS_LOCAL_JSON__", json.dumps(local_mode))
+        .replace("__GOOGLE_CLIENT_ID_JSON__", json.dumps(GOOGLE_CLIENT_ID))
+        .replace("__INITIAL_USER_JSON__", json.dumps(user))
+    )
+    return HTMLResponse(html)
+
+
+@app.post("/api/auth/google")
+def auth_google(req: GoogleAuthRequest):
+    if _is_local():
+        return {"user": None, "local": True}
+    if not GOOGLE_CLIENT_ID:
+        raise HTTPException(
+            status_code=503,
+            detail="Cloud authentication is not configured (GOOGLE_CLIENT_ID missing).",
+        )
+    try:
+        from google.auth.transport import requests as google_requests
+        from google.oauth2 import id_token
+
+        idinfo = id_token.verify_oauth2_token(
+            req.credential,
+            google_requests.Request(),
+            GOOGLE_CLIENT_ID,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=401, detail=f"Invalid Google sign-in token: {exc}")
+
+    if not idinfo.get("email_verified"):
+        raise HTTPException(status_code=401, detail="Google account email is not verified.")
+
+    email = str(idinfo.get("email", "")).lower()
+    if ALLOWED_EMAILS and email not in ALLOWED_EMAILS:
+        raise HTTPException(status_code=403, detail="This Google account is not authorized.")
+
+    user = {
+        "uid": str(idinfo["sub"]),
+        "email": email,
+        "name": str(idinfo.get("name", "")),
+    }
+    resp = JSONResponse({"user": user})
+    resp.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=_sign_session(user),
+        max_age=SESSION_TTL_SECONDS,
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        path="/",
+    )
+    return resp
+
+
+@app.post("/api/auth/logout")
+def auth_logout():
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return resp
+
+
+@app.get("/api/auth/me")
+def auth_me(request: Request):
+    if _is_local():
+        return {"local": True, "user": None}
+    return {"local": False, "user": _get_current_user(request)}
 
 
 @app.post("/api/upload-url")
-def create_upload_url(req: UploadUrlRequest):
+def create_upload_url(req: UploadUrlRequest, request: Request):
     _check_passcode(req.passcode)
+    user = _require_user(request)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     job_id = f"{stamp}-{uuid.uuid4().hex[:6]}"
     if _is_local():
         _local_job_dir(job_id)
         return {"job_id": job_id, "upload_url": f"/api/local-upload/{job_id}", "content_type": req.content_type}
+    assert user is not None
     bucket = _get_bucket()
-    blob = bucket.blob(f"jobs/{job_id}/input.mp4")
+    prefix = _gcs_job_prefix(user["uid"], job_id)
+    blob = bucket.blob(f"{prefix}/input.mp4")
     url = _signed_url(blob, method="PUT", content_type=req.content_type, minutes=30)
     return {"job_id": job_id, "upload_url": url, "content_type": req.content_type}
 
@@ -365,11 +640,13 @@ async def local_upload(job_id: str, request: Request):
 
 
 @app.post("/api/jobs/{job_id}/process")
-def process_job(job_id: str, req: ProcessRequest):
+def process_job(job_id: str, req: ProcessRequest, request: Request):
     _check_passcode(req.passcode)
     _validate_job_id(job_id)
+    user = _require_user(request)
     local_mode = _is_local()
     bucket = None if local_mode else _get_bucket()
+    gcs_prefix = None if local_mode else _gcs_job_prefix(user["uid"], job_id)
 
     def stream():
         workdir = None if local_mode else Path(tempfile.mkdtemp(prefix=f"roboumpire_{job_id}_"))
@@ -382,13 +659,13 @@ def process_job(job_id: str, req: ProcessRequest):
                     return
                 yield json.dumps({"log": "Starting local pipeline...", "progress": 55}) + "\n"
             else:
-                assert workdir is not None and bucket is not None
+                assert workdir is not None and bucket is not None and gcs_prefix is not None
                 in_video = workdir / "input.mp4"
                 out_dir = workdir / "output"
                 out_dir.mkdir()
 
                 yield json.dumps({"log": "Downloading uploaded video...", "progress": 55}) + "\n"
-                in_blob = bucket.blob(f"jobs/{job_id}/input.mp4")
+                in_blob = bucket.blob(f"{gcs_prefix}/input.mp4")
                 if not in_blob.exists():
                     yield json.dumps({"error": "Uploaded video not found in Cloud Storage."}) + "\n"
                     return
@@ -442,15 +719,15 @@ def process_job(job_id: str, req: ProcessRequest):
             if local_mode:
                 (out_dir / "meta.json").write_text(json.dumps(meta))
             else:
-                assert bucket is not None
+                assert bucket is not None and gcs_prefix is not None
                 yield json.dumps({"log": "Uploading DRS replays to Cloud Storage...", "progress": 93}) + "\n"
                 upload_exts = {".mp4", ".png", ".html", ".json", ".jpg"}
                 for f in sorted(out_dir.iterdir()):
                     if f.is_file() and f.suffix.lower() in upload_exts:
-                        b = bucket.blob(f"jobs/{job_id}/{f.name}")
+                        b = bucket.blob(f"{gcs_prefix}/{f.name}")
                         b.upload_from_filename(str(f))
 
-                meta_blob = bucket.blob(f"jobs/{job_id}/meta.json")
+                meta_blob = bucket.blob(f"{gcs_prefix}/meta.json")
                 meta_blob.upload_from_string(json.dumps(meta), content_type="application/json")
 
             yield json.dumps({"progress": 100, "viewer_url": f"/jobs/{job_id}/viewer.html"}) + "\n"
@@ -464,7 +741,7 @@ def process_job(job_id: str, req: ProcessRequest):
 
 
 @app.get("/api/sessions")
-def list_sessions():
+def list_sessions(request: Request):
     sessions = []
     if _is_local():
         if LOCAL_DATA_DIR.exists():
@@ -474,8 +751,10 @@ def list_sessions():
                 except Exception:
                     pass
     else:
+        user = _require_user(request)
+        assert user is not None
         bucket = _get_bucket()
-        for blob in bucket.list_blobs(prefix="jobs/"):
+        for blob in bucket.list_blobs(prefix=f"users/{user['uid']}/jobs/"):
             if blob.name.endswith("/meta.json"):
                 try:
                     sessions.append(json.loads(blob.download_as_text()))
@@ -486,7 +765,7 @@ def list_sessions():
 
 
 @app.get("/jobs/{job_id}/viewer.html", response_class=HTMLResponse)
-def get_viewer(job_id: str):
+def get_viewer(job_id: str, request: Request):
     _validate_job_id(job_id)
     if _is_local():
         vfile = LOCAL_DATA_DIR / job_id / "viewer.html"
@@ -494,8 +773,13 @@ def get_viewer(job_id: str):
             raise HTTPException(status_code=404, detail="Viewer not found.")
         html = vfile.read_text()
     else:
+        if not GOOGLE_CLIENT_ID:
+            raise HTTPException(status_code=503, detail="Cloud authentication is not configured.")
+        user = _get_current_user(request)
+        if user is None:
+            return RedirectResponse("/", status_code=302)
         bucket = _get_bucket()
-        blob = bucket.blob(f"jobs/{job_id}/viewer.html")
+        blob = bucket.blob(f"{_gcs_job_prefix(user['uid'], job_id)}/viewer.html")
         if not blob.exists():
             raise HTTPException(status_code=404, detail="Viewer not found.")
         html = blob.download_as_text()
@@ -509,7 +793,7 @@ def get_viewer(job_id: str):
 
 
 @app.get("/jobs/{job_id}/{filename}")
-def get_job_asset(job_id: str, filename: str):
+def get_job_asset(job_id: str, filename: str, request: Request):
     _validate_job_id(job_id)
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", filename):
         raise HTTPException(status_code=400, detail="Invalid filename.")
@@ -518,8 +802,10 @@ def get_job_asset(job_id: str, filename: str):
         if not fpath.is_file():
             raise HTTPException(status_code=404, detail="File not found.")
         return FileResponse(fpath)
+    user = _require_user(request)
+    assert user is not None
     bucket = _get_bucket()
-    blob = bucket.blob(f"jobs/{job_id}/{filename}")
+    blob = bucket.blob(f"{_gcs_job_prefix(user['uid'], job_id)}/{filename}")
     if not blob.exists():
         raise HTTPException(status_code=404, detail="File not found.")
-    return RedirectResponse(_signed_url(blob, method="GET", minutes=60), status_code=302)
+    return RedirectResponse(_signed_url(blob, method="GET", minutes=15), status_code=302)
