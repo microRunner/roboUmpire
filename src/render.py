@@ -324,12 +324,13 @@ def render_summary_image(
         cv2.circle(panel, map_zy(traj.impact_point.z, traj.impact_point.y), 7, (255, 80, 255), 2)
     cv2.circle(panel, map_zy(cal.camera_to_stumps_m, traj.stump_y_m), 7, v_color, -1)
 
-    # --- Bottom panel: Top-Down View (Z: 0..7.5m, X_rel: -0.6..+0.6m) ---
-    tx0, ty0, tw, th = margin, 520, 540 - 2 * margin, 360
+    # --- Bottom panel: Top-Down View (true 1:1 physical scale) ---
+    tx0, ty0, tw, th = margin, 520, 540 - 2 * margin, 350
     cv2.rectangle(panel, (tx0, ty0), (tx0 + tw, ty0 + th), (45, 45, 55), -1)
-    cv2.putText(panel, "TOP-DOWN VIEW (Line vs Distance)", (tx0, 498), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (235, 235, 235), 2, cv2.LINE_AA)
+    cv2.putText(panel, "TOP-DOWN VIEW (1:1 Scale)", (tx0, 498), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (235, 235, 235), 2, cv2.LINE_AA)
 
-    x_span = 0.65
+    # True 1:1 meters-per-pixel on both Z and X axes
+    x_span = (th * 0.5) * (z_max / tw)
 
     def map_zx(z: float, x_abs: float) -> tuple:
         x_rel = x_abs - cal.stump_center_x_m
@@ -337,16 +338,44 @@ def render_summary_image(
         py = int(ty0 + th * 0.5 + (x_rel / x_span) * (th * 0.5))
         return (px, py)
 
+    # Distance & lateral grid (1m squares)
+    for zm in range(0, 8):
+        p1 = map_zx(zm, cal.stump_center_x_m - x_span)
+        p2 = map_zx(zm, cal.stump_center_x_m + x_span)
+        cv2.line(panel, p1, p2, (60, 60, 72), 1)
+        cv2.putText(panel, f"{zm}m", (p1[0] - 12, ty0 + th + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (180, 180, 180), 1)
+    for xm in [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0]:
+        if abs(xm) > x_span:
+            continue
+        p1 = map_zx(0, cal.stump_center_x_m + xm)
+        p2 = map_zx(z_max, cal.stump_center_x_m + xm)
+        cv2.line(panel, p1, p2, (60, 60, 72), 1)
+        lbl = "0m" if xm == 0.0 else f"{xm:+.0f}m"
+        cv2.putText(panel, lbl, (8, p1[1] + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (165, 165, 165), 1)
+
     # Stump corridor shading
     half_w = cal.stump_width_m / 2.0
     c_tl = map_zx(0, cal.stump_center_x_m - half_w)
     c_br = map_zx(cal.camera_to_stumps_m, cal.stump_center_x_m + half_w)
-    cv2.rectangle(panel, c_tl, c_br, (52, 68, 52), -1)
+    cv2.rectangle(panel, c_tl, c_br, (52, 72, 52), -1)
     cv2.line(panel, map_zx(0, cal.stump_center_x_m), map_zx(z_max, cal.stump_center_x_m), (85, 105, 85), 1)
+
+    # OFF / LEG side labels (RHB: -X top = OFF, +X bottom = LEG; LHB: flipped)
+    hand = traj.lbw.batter_hand if traj.lbw is not None else "RHB"
+    top_side = "OFF" if hand == "RHB" else "LEG"
+    bot_side = "LEG" if hand == "RHB" else "OFF"
+    cv2.putText(panel, top_side, (tx0 + tw - 46, ty0 + 22), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (150, 150, 165), 1, cv2.LINE_AA)
+    cv2.putText(panel, bot_side, (tx0 + tw - 46, ty0 + th - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (150, 150, 165), 1, cv2.LINE_AA)
+
+    # Camera position marker at (Z=0, X_abs=0)
+    cam_px, cam_py = map_zx(0.0, 0.0)
+    cam_py = max(ty0 + 10, min(ty0 + th - 10, cam_py))
+    cv2.circle(panel, (cam_px + 5, cam_py), 4, (230, 180, 90), -1, cv2.LINE_AA)
+    cv2.putText(panel, "CAM", (cam_px + 13, cam_py + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (230, 180, 90), 1, cv2.LINE_AA)
 
     # Three stump dots
     for frac in [-1.0, 0.0, 1.0]:
-        cv2.circle(panel, map_zx(cal.camera_to_stumps_m, cal.stump_center_x_m + frac * half_w), 5, (60, 230, 60), -1)
+        cv2.circle(panel, map_zx(cal.camera_to_stumps_m, cal.stump_center_x_m + frac * half_w), 3, (60, 230, 60), -1)
 
     # Trajectory curve (top-down)
     for i in range(len(traj.curve) - 1):
@@ -363,7 +392,7 @@ def render_summary_image(
 
     # Footer stats
     footer = f"Reproj err: {traj.reproj_err_px:.1f} px | Impact Z: {traj.impact_z_m:.2f} m | Stump X: {traj.stump_x_m*100:+.1f} cm, Y: {traj.stump_y_m*100:.1f} cm"
-    cv2.putText(panel, footer, (20, 930), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (200, 200, 200), 1, cv2.LINE_AA)
+    cv2.putText(panel, footer, (20, 935), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (200, 200, 200), 1, cv2.LINE_AA)
 
     combined = np.hstack([cam_small, panel])
     cv2.imwrite(out_path, combined)
